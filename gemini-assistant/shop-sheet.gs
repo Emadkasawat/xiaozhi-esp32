@@ -1,5 +1,5 @@
 /**
- * سكريبت شيت المحل: أسعار الأصناف ودفتر الآجل لجهاز Gemini.
+ * سكريبت شيت المحل: أسعار الأصناف ودفتر الآجل والنواقص لجهاز Gemini.
  * 1) غيّر كلمة السر اللي تحت لكلمة سر من عندك (حروف وأرقام إنجليزي من غير مسافات).
  * 2) Deploy > New deployment > Web app، Execute as: Me، Who has access: Anyone.
  * 3) انسخ رابط الـ Web app وحطه في صفحة إعداد الجهاز مع نفس كلمة السر.
@@ -8,6 +8,7 @@ const PASSWORD = 'CHANGE-ME';
 
 const ITEMS = 'الأصناف';
 const CREDIT = 'الآجل';
+const NEEDS = 'النواقص';
 
 function doGet(e) {
   const p = e.parameter || {};
@@ -19,6 +20,9 @@ function doGet(e) {
       case 'add_credit': return out(addCredit(p.customer, p.amount, p.kind, p.note));
       case 'balance': return out(balance(p.customer));
       case 'debtors': return out(debtors());
+      case 'need_add': return out(needAdd(p.items));
+      case 'need_list': return out(needList());
+      case 'need_remove': return out(needRemove(p.number));
       case 'ping': return out('الشيت متوصل');
     }
     return out('أمر مش معروف');
@@ -45,6 +49,7 @@ function getSheet(name, headers) {
 }
 
 function itemsSheet() { return getSheet(ITEMS, ['الصنف', 'السعر', 'ملاحظة', 'آخر تعديل']); }
+function needsSheet() { return getSheet(NEEDS, ['الصنف', 'اتضاف يوم']); }
 function creditSheet() { return getSheet(CREDIT, ['التاريخ', 'الزبون', 'أخد', 'دفع', 'ملاحظة']); }
 
 // Makes Arabic spelling differences (أ/ا، ة/ه، ى/ي، تشكيل) not matter.
@@ -216,4 +221,43 @@ function debtors() {
   const sum = owing.reduce((s, k) => s + totals[k], 0);
   return owing.slice(0, 15).map(k => display[k] + ' ' + totals[k]).join('، ') +
     '. الإجمالي ' + sum + ' جنيه';
+}
+
+// ---- النواقص: الأصناف اللي خلصت أو قربت تخلص ومحتاج تطلبها.
+function needItems(sh) {
+  return rows(sh).filter(r => String(r.v[0]).trim());
+}
+
+function needAdd(items) {
+  const sh = needsSheet();
+  const have = needItems(sh).map(r => norm(r.v[0]));
+  const list = String(items || '').split(/[,،\n]/).map(x => x.trim()).filter(Boolean);
+  let added = 0;
+  list.forEach(it => {
+    if (have.indexOf(norm(it)) >= 0) return;
+    sh.appendRow([it, new Date()]);
+    have.push(norm(it));
+    added++;
+  });
+  return 'ضفت ' + added + '، القايمة فيها دلوقتي ' + have.length + ' صنف';
+}
+
+function needList() {
+  const list = needItems(needsSheet());
+  if (!list.length) return 'قايمة النواقص فاضية';
+  return list.map((r, i) => (i + 1) + ') ' + r.v[0]).join('، ');
+}
+
+function needRemove(number) {
+  const sh = needsSheet();
+  const list = needItems(sh);
+  const n = parseInt(number, 10);
+  if (n === 0) {
+    if (sh.getLastRow() > 1) sh.deleteRows(2, sh.getLastRow() - 1);
+    return 'مسحت قايمة النواقص كلها';
+  }
+  if (!(n >= 1 && n <= list.length)) return 'مفيش صنف بالرقم ده في النواقص';
+  const name = list[n - 1].v[0];
+  sh.deleteRow(list[n - 1].row);
+  return 'شلت ' + name + '، فاضل ' + (list.length - 1) + ' صنف';
 }

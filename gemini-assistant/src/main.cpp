@@ -1198,7 +1198,7 @@ void sendSetup() {
          "restock list.\",\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"items\":{\"type\":\"STRING\","
          "\"description\":\"One or more items separated by commas, in the user's Arabic words\"}},"
          "\"required\":[\"items\"]}},"
-         "{\"name\":\"need_list\",\"description\":\"Read the restock list with item numbers.\"},"
+         "{\"name\":\"need_list\",\"description\":\"Read the restock list with item numbers (always fetch it again, it can be edited in the sheet).\"},"
          "{\"name\":\"need_remove\",\"description\":\"Remove an item from the restock list by its number from "
          "need_list, or 0 to clear the whole list.\","
          "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"number\":{\"type\":\"INTEGER\"}},"
@@ -1290,6 +1290,34 @@ String callSheet(const String &query) {
   http.end();
   Serial.printf("[sheet] %d %s\n", code, body.c_str());
   return body;
+}
+
+// The restock list goes to the shop sheet when one is connected. Items saved on the
+// device before that are moved over once. False when the sheet script is too old
+// (no need_* actions) or unreachable; the device keeps the list itself then.
+bool sheetHasNeeds = true, sheetNeedsChecked = false;
+bool moveNeedsToSheet() {
+  if (sheetNeedsChecked && needs.isEmpty()) return true;  // checked once already this power-on
+  String r = callSheet("action=need_list");
+  sheetHasNeeds = !r.startsWith("sheet_") && r.indexOf("أمر مش معروف") < 0 && r.indexOf("خطأ") < 0;
+  if (!sheetHasNeeds) return false;
+  sheetNeedsChecked = true;
+  if (needs.length()) {
+    String items = needs;
+    items.trim();
+    items.replace("\n", ",");
+    String a = callSheet("action=need_add&items=" + urlEncode(items));
+    if (!a.startsWith("sheet_")) {
+      needs = "";
+      saveNeeds();
+    }
+  }
+  return true;
+}
+
+String needsNote() {
+  if (settings.sheetUrl.isEmpty() || sheetHasNeeds) return "";
+  return " (saved on the device: the shop sheet script must be updated to keep the list in the sheet)";
 }
 
 void handleToolCall(const char *msg) {
@@ -1438,6 +1466,12 @@ void handleToolCall(const char *msg) {
       timerOn = false;
       screenDirty = true;
       sendToolResponse(id, name, was ? "timer cancelled" : "no timer running");
+    } else if (name.startsWith("need_") && settings.sheetUrl.length() && moveNeedsToSheet()) {
+      // The restock list lives in the shop sheet (tab "النواقص") so it can be seen and kept there.
+      String q = "action=" + name;
+      if (name == "need_add") q += "&items=" + urlEncode(jsonField(call, "items"));
+      if (name == "need_remove") q += "&number=" + jsonRaw(call, "number");
+      sendToolResponse(id, name, callSheet(q));
     } else if (name == "need_add") {
       String items = jsonField(call, "items");
       items.replace("،", ",");
@@ -1455,18 +1489,19 @@ void handleToolCall(const char *msg) {
         start = end + 1;
       }
       saveNeeds();
-      sendToolResponse(id, name, "added " + String(added) + ", the list now has " + String(needCount()) + " items");
+      sendToolResponse(id, name, "added " + String(added) + ", the list now has " + String(needCount()) + " items" +
+                                     needsNote());
     } else if (name == "need_list") {
-      sendToolResponse(id, name, listNeeds());
+      sendToolResponse(id, name, listNeeds() + needsNote());
     } else if (name == "need_remove") {
       int n = jsonRaw(call, "number").toInt();
       if (n == 0) {
         needs = "";
         saveNeeds();
-        sendToolResponse(id, name, "list cleared");
+        sendToolResponse(id, name, "list cleared" + needsNote());
       } else if (removeNeed(n)) {
         saveNeeds();
-        sendToolResponse(id, name, "removed, " + String(needCount()) + " items left");
+        sendToolResponse(id, name, "removed, " + String(needCount()) + " items left" + needsNote());
       } else {
         sendToolResponse(id, name, "no item with that number");
       }
