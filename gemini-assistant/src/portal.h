@@ -281,6 +281,8 @@ void runPortal(bool forced, const char *screenHint) {
          "max=\"5000\" value=\"" + String(settings.micThreshold) + "\"></label>";
     b += "<label class=\"inline\"><input type=\"checkbox\" name=\"flip\" value=\"1\"" +
          String(settings.flip ? " checked" : "") + ">اقلب الشاشة</label>";
+    b += "<label class=\"inline\"><input type=\"checkbox\" name=\"vibrate\" value=\"1\"" +
+         String(settings.vibrate ? " checked" : "") + ">شغّل الاهتزاز (موتور على GPIO 8)</label>";
     b += "<label>الموديل<input type=\"text\" name=\"model\" dir=\"ltr\" value=\"" + esc(settings.model) + "\"></label>";
     b += "<label class=\"inline\"><input type=\"checkbox\" name=\"clearsheet\" value=\"1\">افصل الشيت</label>";
     b += "<button class=\"btn\">حفظ الإعدادات</button></form></details>";
@@ -389,6 +391,7 @@ void runPortal(bool forced, const char *screenHint) {
     int thr = server.arg("micthr").toInt();
     if (thr > 0) settings.micThreshold = thr;
     settings.flip = server.arg("flip") == "1";
+    settings.vibrate = server.arg("vibrate") == "1";
     String url = server.arg("sheeturl");
     url.trim();
     if (url.startsWith("https://")) settings.sheetUrl = url;

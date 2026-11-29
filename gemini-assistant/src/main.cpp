@@ -44,6 +44,8 @@ static const int PIN_OLED_SDA = 41;
 static const int PIN_OLED_SCL = 42;
 static const int PIN_TALK = 47;
 static const int PIN_BOOT = 0;
+static const int PIN_VIB_MOT = 8;  // vibration module MOT (high = motor on)
+static const int PIN_VIB_LED = 9;  // vibration module LED (high = LED on)
 
 static const i2s_port_t I2S_MIC = I2S_NUM_0;
 static const i2s_port_t I2S_SPK = I2S_NUM_1;
@@ -86,6 +88,7 @@ struct Settings {
   int micThreshold = 400; // hands-free: mic level that counts as speech
   String sheetUrl;        // shop sheet Apps Script web app (prices + credit ledger)
   String sheetPassword;
+  bool vibrate = true;    // buzz the vibration motor on button presses, replies and reminders
 } settings;
 
 Preferences prefs;
@@ -100,6 +103,7 @@ void loadSettings() {
   settings.micThreshold = prefs.getInt("micthr", 400);
   settings.sheetUrl = prefs.getString("sheeturl", "");
   settings.sheetPassword = prefs.getString("sheetpw", "");
+  settings.vibrate = prefs.getBool("vibrate", true);
   prefs.end();
   if (settings.model.isEmpty()) settings.model = DEFAULT_MODEL;
   settings.volume = constrain(settings.volume, 1, 100);
@@ -115,11 +119,63 @@ void saveSettings() {
   prefs.putInt("micthr", settings.micThreshold);
   prefs.putString("sheeturl", settings.sheetUrl);
   prefs.putString("sheetpw", settings.sheetPassword);
+  prefs.putBool("vibrate", settings.vibrate);
   prefs.end();
 }
 
 // ---------------------------------------------------------------- display
 U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+
+
+// ---------------------------------------------------------------- vibration motor
+// Small module with VCC / MOT / LED / GND. Patterns run in their own task so a
+// slow network call in loop() never leaves the motor stuck on.
+// A pattern is a list of on/off times in ms: on, off, on, off, ... ending with 0.
+static const uint16_t VIB_TAP[] = {60, 0};                         // button press
+static const uint16_t VIB_REPLY[] = {120, 0};                      // Gemini starts answering
+static const uint16_t VIB_DOUBLE[] = {70, 90, 70, 0};              // snooze / done
+static const uint16_t VIB_REMINDER[] = {400, 200, 400, 200, 400, 0};  // reminder ringing
+static const uint16_t VIB_TEST[] = {250, 150, 250, 0};             // power-on check
+const uint16_t *volatile vibPattern = nullptr;
+volatile bool vibListenLed = false;  // LED stays on while the mic is recording
+TaskHandle_t vibTaskHandle = nullptr;
+
+void vibOut(bool on) {
+  digitalWrite(PIN_VIB_MOT, on ? HIGH : LOW);
+  digitalWrite(PIN_VIB_LED, (on || vibListenLed) ? HIGH : LOW);
+}
+
+void vibTask(void *) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+    const uint16_t *p = vibPattern;
+    vibPattern = nullptr;
+    if (!p) {
+      vibOut(false);  // keeps the LED in step with vibListenLed
+      continue;
+    }
+    for (bool on = true; *p; p++, on = !on) {
+      vibOut(on);
+      if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(*p)) && vibPattern) break;  // a newer pattern wins
+    }
+    vibOut(false);
+    if (vibPattern) xTaskNotifyGive(vibTaskHandle);
+  }
+}
+
+void vibrate(const uint16_t *pattern) {
+  if (!settings.vibrate || !vibTaskHandle) return;
+  vibPattern = pattern;
+  xTaskNotifyGive(vibTaskHandle);
+}
+
+void setupVibration() {
+  pinMode(PIN_VIB_MOT, OUTPUT);
+  pinMode(PIN_VIB_LED, OUTPUT);
+  digitalWrite(PIN_VIB_MOT, LOW);
+  digitalWrite(PIN_VIB_LED, LOW);
+  xTaskCreatePinnedToCore(vibTask, "vib", 2048, nullptr, 2, &vibTaskHandle, 1);
+}
 
 enum class State { Boot, Setup, Wifi, Connecting, Ready, Listening, Thinking, Speaking, Radio, Error };
 volatile State state = State::Boot;
@@ -144,6 +200,15 @@ const char *stateTitle(State s) {
 
 void setState(State s, const String &d = "") {
   if (s != state || d != detail) {
+    if (s != state) {
+      // Buzz once when Gemini's answer starts; light the LED while listening.
+      if (s == State::Speaking && (state == State::Thinking || state == State::Listening)) vibrate(VIB_REPLY);
+      bool listening = s == State::Listening;
+      if (listening != vibListenLed) {
+        vibListenLed = listening;
+        if (vibTaskHandle) xTaskNotifyGive(vibTaskHandle);
+      }
+    }
     state = s;
     detail = d;
     screenDirty = true;
@@ -1679,6 +1744,7 @@ void startTalking() {
   micFill = 0;
   i2s_start(I2S_MIC);
   sendRealtime("\"activityStart\":{}");
+  vibrate(VIB_TAP);
   recording = true;
   turnDone = false;
   setState(State::Listening);
@@ -1725,6 +1791,7 @@ void ackSnooze() {
   ackNextMs = millis() + SNOOZE_MS;
   ackRings = 0;
   queueBeeps(1, 880.0f);
+  vibrate(VIB_DOUBLE);
   setState(State::Ready, "Snoozed 10 minutes");
 }
 
@@ -1733,6 +1800,7 @@ void ackDone() {
   if (!ackActive) return;
   ackActive = false;
   queueBeeps(2, 1320.0f, 110, 90);
+  vibrate(VIB_DOUBLE);
   setState(State::Ready, "Reminder done");
 }
 
@@ -1792,6 +1860,7 @@ void checkReminders() {
     uint32_t t0 = millis();
     while (flushPlayback && millis() - t0 < 500) delay(5);
     queueChime();
+    vibrate(VIB_REMINDER);
     turnDone = false;
     lastFiredText = pendingReminder;
     lastFiredKind = pendingKind;
@@ -1838,6 +1907,8 @@ void setup() {
   loadSettings();
   loadReminders();
   loadNeeds();
+  setupVibration();
+  vibrate(VIB_TEST);  // a short buzz at power-on shows the motor is wired right
 
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
   oled.setBusClock(400000);
@@ -1911,6 +1982,7 @@ void loop() {
       // A reminder is waiting for an answer: short presses answer it,
       // holding the button still talks (handled below).
       if (pressed) {
+        vibrate(VIB_TAP);
         ackPressMs = millis();
         ackHeld = true;
       } else if (ackHeld) {
@@ -1923,7 +1995,10 @@ void loop() {
         }
       }
     } else if (settings.handsFree) {
-      if (pressed && state == State::Speaking) flushPlayback = true;  // stop talking
+      if (pressed && state == State::Speaking) {
+        flushPlayback = true;  // stop talking
+        vibrate(VIB_TAP);
+      }
     } else if (pressed && sessionReady) {
       startTalking();
     } else if (!pressed && recording) {
