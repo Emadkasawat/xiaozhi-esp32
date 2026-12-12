@@ -262,6 +262,11 @@ void runPortal(bool forced, const char *screenHint) {
     b += "<h2>الشبكات المحفوظة</h2>" + savedList(cur);
     b += "<a class=\"btn\" href=\"/add\">+ إضافة شبكة جديدة</a>";
 
+    rollUsageDay();
+    b += "<div class=\"card\" style=\"padding:14px 16px\"><div class=\"small\">تكلفة Gemini التقريبية</div>"
+         "<div class=\"name\">النهارده " + money(usage.today) + " &nbsp;·&nbsp; الشهر " +
+         money(usage.monthCost) + (haveCredit() ? " &nbsp;·&nbsp; الباقي " + money(max(0.0, creditLeft())) : String("")) +
+         "</div></div>";
     b += "<details class=\"card\"><summary>إعدادات متقدمة (محفوظة)</summary>"
          "<form class=\"form\" method=\"post\" action=\"/adv\">";
     b += "<label>مفتاح Gemini<input type=\"password\" name=\"key\" autocomplete=\"off\" placeholder=\"" +
@@ -283,6 +288,15 @@ void runPortal(bool forced, const char *screenHint) {
          String(settings.flip ? " checked" : "") + ">اقلب الشاشة</label>";
     b += "<label class=\"inline\"><input type=\"checkbox\" name=\"vibrate\" value=\"1\"" +
          String(settings.vibrate ? " checked" : "") + ">شغّل الاهتزاز (موتور على GPIO 8)</label>";
+    b += "<label>نبهني لو تكلفة اليوم عدّت (بالدولار، 0 = من غير تنبيه)<input type=\"number\" name=\"limit\" "
+         "min=\"0\" step=\"0.01\" dir=\"ltr\" value=\"" + String(dailyLimit, 2) + "\"></label>";
+    b += "<label>رصيدك دلوقتي في Google AI Studio بالدولار (اكتبه بعد كل شحن)<input type=\"number\" name=\"credit\" "
+         "min=\"0\" step=\"0.01\" dir=\"ltr\" placeholder=\"" +
+         String(haveCredit() ? "الباقي تقريبًا " + money(max(0.0, creditLeft())) + "، سيبه فاضي عشان يفضل" : "مثلًا 5") +
+         "\"></label>";
+    b += "<label>الذاكرة: حاجات بيفتكرها عنك (كل معلومة في سطر)<textarea name=\"memory\" rows=\"6\" "
+         "style=\"border-radius:12px;border:1.5px solid #c9d3d0;padding:10px 14px;font-size:16px;font-family:inherit\">" +
+         esc(memory) + "</textarea></label>";
     b += "<label>الموديل<input type=\"text\" name=\"model\" dir=\"ltr\" value=\"" + esc(settings.model) + "\"></label>";
     b += "<label class=\"inline\"><input type=\"checkbox\" name=\"clearsheet\" value=\"1\">افصل الشيت</label>";
     b += "<button class=\"btn\">حفظ الإعدادات</button></form></details>";
@@ -402,6 +416,14 @@ void runPortal(bool forced, const char *screenHint) {
       settings.sheetUrl = "";
       settings.sheetPassword = "";
     }
+    String lim = server.arg("limit");
+    lim.trim();
+    if (lim.length()) dailyLimit = max(0.0f, lim.toFloat());
+    String credit = server.arg("credit");
+    credit.trim();
+    if (credit.length()) setCredit(max(0.0f, credit.toFloat()));
+    saveUsageSettings();
+    if (server.hasArg("memory")) setMemoryText(server.arg("memory"));
     saveSettings();
     oled.setDisplayRotation(settings.flip ? U8G2_R2 : U8G2_R0);
     screenDirty = true;

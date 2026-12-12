@@ -76,7 +76,11 @@ static const char *SYSTEM_PROMPT =
     "لو قال إن صنف خلص أو ناقص أو قرب يخلص استخدم need_add. لو سأل عن النواقص أو هيطلب إيه استخدم need_list. "
     "لو قال إنه جاب صنف من النواقص أو طلب البضاعة استخدم need_remove. "
     "لو قال عن التذكير اللي رن إنه خلص أو تمام أو عرفت استخدم reminder_done. "
-    "لو سأل الساعة كام أو التاريخ استخدم get_time.";
+    "لو سأل الساعة كام أو التاريخ استخدم get_time. "
+    "لو قالك اسمه أو حاجة عن نفسه أو عيلته أو شغله أو حاجة بيحبها أو مبيحبهاش، أو قال افتكر كذا، استخدم remember_fact "
+    "واكتب الحقيقة في جملة قصيرة بالعربي؛ ولو بتعدّل حاجة محفوظة قبل كده ابعت رقمها في replaces. "
+    "لو قال انسى كذا استخدم forget_fact، ولو سأل إنت فاكر إيه عني استخدم list_memory. "
+    "لو سأل صرفت قد إيه أو التكلفة أو الاستهلاك أو الرصيد استخدم get_usage، وقول المبلغ بالدولار باختصار.";
 
 // ---------------------------------------------------------------- settings
 struct Settings {
@@ -239,11 +243,53 @@ extern bool ackActive;
 bool timerActive();
 uint32_t timerSecondsLeft();
 String nextReminderLine();
+String usageShort();
+extern float dailyLimit;
+bool usageOverLimit();
+
+// Idle screen: a big clock with the date, today's Gemini cost at the top.
+void drawIdleClock(time_t now) {
+  struct tm t;
+  localtime_r(&now, &t);
+  oled.setFont(u8g2_font_6x10_tr);
+  oled.drawStr(0, 9, "Ready");
+  String cost = usageShort() + (usageOverLimit() ? "!" : "");
+  oled.drawStr(128 - oled.getStrWidth(cost.c_str()), 9, cost.c_str());
+  if (usageOverLimit()) oled.drawFrame(128 - oled.getStrWidth(cost.c_str()) - 2, 0, oled.getStrWidth(cost.c_str()) + 2, 11);
+
+  int h12 = t.tm_hour % 12 == 0 ? 12 : t.tm_hour % 12;
+  char clk[8];
+  snprintf(clk, sizeof(clk), "%d:%02d", h12, t.tm_min);
+  oled.setFont(u8g2_font_logisoso24_tn);
+  int w = oled.getStrWidth(clk);
+  const char *ampm = t.tm_hour < 12 ? "AM" : "PM";
+  int x = (128 - (w + 16)) / 2;
+  oled.drawStr(x, 40, clk);
+  oled.setFont(u8g2_font_6x10_tr);
+  oled.drawStr(x + w + 3, 40, ampm);
+
+  char date[24];
+  strftime(date, sizeof(date), "%a %d %b %Y", &t);
+  oled.drawStr((128 - oled.getStrWidth(date)) / 2, 52, date);
+
+  if (!settings.handsFree) {  // hands-free draws the mic level on the last line
+    String next = nextReminderLine();
+    if (next.isEmpty()) next = "Hold the button to talk";
+    oled.drawStr(0, 63, next.c_str());
+  }
+}
 
 void drawScreen() {
   if (!screenDirty) return;
   screenDirty = false;
   oled.clearBuffer();
+  time_t nowTs = time(nullptr);
+  if (state == State::Ready && detail.isEmpty() && radioNote.isEmpty() && !timerActive() && !ackActive &&
+      nowTs > 1700000000) {
+    drawIdleClock(nowTs);
+    oled.sendBuffer();
+    return;
+  }
   oled.setFont(u8g2_font_helvB14_tr);
   oled.drawStr(0, 16, stateTitle(state));
   oled.drawHLine(0, 20, 128);
@@ -1142,6 +1188,8 @@ void websocketsOnClose(uint16_t code, const char *reason, size_t len) {
   Serial.printf("[ws] closed by server: %s\n", closeReason.c_str());
 }
 
+#include "extras.h"
+
 void sendSetup() {
   String msg;
   msg.reserve(1500);
@@ -1151,6 +1199,7 @@ void sendSetup() {
          "\"speechConfig\":{\"voiceConfig\":{\"prebuiltVoiceConfig\":{\"voiceName\":\"Kore\"}}}},"
          "\"systemInstruction\":{\"parts\":[{\"text\":\"";
   msg += SYSTEM_PROMPT;
+  msg += memoryPrompt();
   msg += "\"}]},"
          "\"tools\":[{\"googleSearch\":{}},{\"functionDeclarations\":["
          "{\"name\":\"play_radio\",\"description\":\"Play an internet radio station on the device speaker. "
@@ -1203,6 +1252,17 @@ void sendSetup() {
          "need_list, or 0 to clear the whole list.\","
          "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"number\":{\"type\":\"INTEGER\"}},"
          "\"required\":[\"number\"]}},"
+         "{\"name\":\"remember_fact\",\"description\":\"Save a lasting fact about the user (name, family, "
+         "work, likes, dislikes, habits) so you remember it in every future conversation. One short Arabic sentence.\","
+         "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"fact\":{\"type\":\"STRING\"},"
+         "\"replaces\":{\"type\":\"INTEGER\",\"description\":\"Optional: number of an existing fact this one updates\"}},"
+         "\"required\":[\"fact\"]}},"
+         "{\"name\":\"forget_fact\",\"description\":\"Forget a saved fact by its number (see list_memory), or 0 to "
+         "forget everything.\",\"parameters\":{\"type\":\"OBJECT\",\"properties\":{\"number\":{\"type\":\"INTEGER\"}},"
+         "\"required\":[\"number\"]}},"
+         "{\"name\":\"list_memory\",\"description\":\"List the saved facts about the user with their numbers.\"},"
+         "{\"name\":\"get_usage\",\"description\":\"Today's and this month's estimated Gemini API cost and usage "
+         "of this device, and the estimated credit left.\"},"
          "{\"name\":\"set_volume\",\"description\":\"Set the speaker volume.\","
          "\"parameters\":{\"type\":\"OBJECT\",\"properties\":{"
          "\"level\":{\"type\":\"INTEGER\",\"description\":\"1 to 100\"}},\"required\":[\"level\"]}}";
@@ -1520,6 +1580,16 @@ void handleToolCall(const char *msg) {
       } else {
         sendToolResponse(id, name, "no reminder with that number");
       }
+    } else if (name == "remember_fact") {
+      String r = rememberFact(jsonField(call, "fact"), jsonInt(call, "replaces", 0));
+      if (r.startsWith("saved")) vibrate(VIB_TAP);
+      sendToolResponse(id, name, r);
+    } else if (name == "forget_fact") {
+      sendToolResponse(id, name, forgetFact(jsonInt(call, "number", -1)));
+    } else if (name == "list_memory") {
+      sendToolResponse(id, name, listMemory());
+    } else if (name == "get_usage") {
+      sendToolResponse(id, name, usageReport());
     } else if (name == "set_volume") {
       settings.volume = constrain(jsonInt(call, "level", settings.volume), 1, 100);
       saveSettings();
@@ -1581,6 +1651,7 @@ void handleServerMessage(char *msg, size_t len) {
   if (strstr(msg, "\"interrupted\"")) {
     flushPlayback = true;
   }
+  noteUsage(msg, strstr(msg, "\"turnComplete\"") != nullptr);
   if (strstr(msg, "\"turnComplete\"")) {
     turnDone = true;
     sessionTurns++;
@@ -1942,6 +2013,8 @@ void setup() {
   loadSettings();
   loadReminders();
   loadNeeds();
+  loadUsage();
+  loadMemory();
   setupVibration();
   vibrate(VIB_TEST);  // a short buzz at power-on shows the motor is wired right
 
@@ -2075,8 +2148,10 @@ void loop() {
     setState(State::Radio, radioName);
   }
   checkReminders();
+  checkUsageWarning(sessionReady && state == State::Ready && turnDone && playbackIdle() && !recording &&
+                    !gateOpen && !radioActive && !radioPending && pendingReminder.isEmpty());
   static uint32_t lastClockDraw = 0;
-  if (state == State::Ready && millis() - lastClockDraw > 20000) {
+  if ((state == State::Ready || state == State::Connecting) && millis() - lastClockDraw > 5000) {
     lastClockDraw = millis();
     screenDirty = true;
   }
