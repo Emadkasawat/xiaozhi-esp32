@@ -202,8 +202,11 @@ const char *stateTitle(State s) {
   return "";
 }
 
+void faceNoteState(State from, State to);
+
 void setState(State s, const String &d = "") {
   if (s != state || d != detail) {
+    faceNoteState(state, s);
     if (s != state) {
       // Buzz once when Gemini's answer starts; light the LED while listening.
       if (s == State::Speaking && (state == State::Thinking || state == State::Listening)) vibrate(VIB_REPLY);
@@ -247,6 +250,8 @@ String usageShort();
 extern float dailyLimit;
 bool usageOverLimit();
 
+#include "face.h"
+
 // Idle screen: a big clock with the date, today's Gemini cost at the top.
 void drawIdleClock(time_t now) {
   struct tm t;
@@ -283,6 +288,10 @@ void drawScreen() {
   if (!screenDirty) return;
   screenDirty = false;
   oled.clearBuffer();
+  if (faceDraw()) {
+    oled.sendBuffer();
+    return;
+  }
   time_t nowTs = time(nullptr);
   if (state == State::Ready && detail.isEmpty() && radioNote.isEmpty() && !timerActive() && !ackActive &&
       nowTs > 1700000000) {
@@ -413,6 +422,11 @@ void playbackTask(void *) {
     }
     playbackActive = true;
     size_t n = got / 2;
+    // Loudness for the talking mouth on the face.
+    int32_t sum = 0;
+    for (size_t i = 0; i < n; i++) sum += abs(mono[i]);
+    int level = n ? sum / (int32_t)n : 0;
+    if (level > speakPeak) speakPeak = level;
     int gain = settings.volume * 256 / 100;
     for (size_t i = 0; i < n; i++) {
       int32_t v = ((int32_t)mono[i] * gain) >> 8;
@@ -1295,6 +1309,8 @@ void sendSetup() {
            "\"required\":[\"customer\"]}}";
   }
   msg += "]}]";
+  // Short text of what was said, so the face can react (cheap: a few text tokens).
+  msg += ",\"inputAudioTranscription\":{},\"outputAudioTranscription\":{}";
   // Old talk is trimmed once the context grows, so each turn stays cheap.
   msg += ",\"contextWindowCompression\":{\"triggerTokens\":12000,\"slidingWindow\":{\"targetTokens\":6000}}";
   if (!settings.handsFree) {
@@ -1611,6 +1627,7 @@ bool ensureDecodeBuf(size_t need) {
 
 void handleServerMessage(char *msg, size_t len) {
   msg[len] = 0;  // payload buffers always have one spare byte
+  faceNoteMessage(msg);
 
   if (strstr(msg, "\"setupComplete\"")) {
     sessionReady = true;
@@ -1899,6 +1916,7 @@ void ackSnooze() {
   queueBeeps(1, 880.0f);
   vibrate(VIB_DOUBLE);
   setState(State::Ready, "Snoozed 10 minutes");
+  faceSetMood(Mood::Wink, 2500);
 }
 
 // Two short presses after a reminder: handled, stop ringing.
@@ -1908,6 +1926,7 @@ void ackDone() {
   queueBeeps(2, 1320.0f, 110, 90);
   vibrate(VIB_DOUBLE);
   setState(State::Ready, "Reminder done");
+  faceSetMood(Mood::Happy, 3000);
 }
 
 void sendClientText(const String &text) {
@@ -2195,11 +2214,12 @@ void loop() {
   if (settings.handsFree && state == State::Thinking && millis() - thinkingSinceMs > 10000) {
     turnDone = true;
     setState(State::Ready);
+    faceSetMood(Mood::Confused, 2500);
   }
 
   // Hands-free: show the mic level while idle, to help tune the threshold.
   static uint32_t lastLevelDraw = 0;
-  if (settings.handsFree && state == State::Ready && millis() - lastLevelDraw > 500) {
+  if (settings.handsFree && state == State::Ready && !faceVisible && millis() - lastLevelDraw > 500) {
     lastLevelDraw = millis();
     oled.setDrawColor(0);
     oled.drawBox(0, 54, 128, 10);
@@ -2215,5 +2235,6 @@ void loop() {
     setState(State::Wifi, "Wi-Fi lost, reconnecting");
   }
 
+  faceLoop();
   drawScreen();
 }
